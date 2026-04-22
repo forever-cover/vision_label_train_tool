@@ -1,0 +1,24 @@
+1.访问网址https://www.anaconda.com/download，在该网站下载miniconda
+
+2.打开miniconda，依次输入下面两条指令：
+    conda create -n vision_label_train_tool python=3.11 -y
+    conda activate vision_label_train_tool
+
+3.进入项目根目录，假设你的项目目录是：E:\vision_label_train_tool，就执行：cd /d E:\vision_label_train_tool
+
+4.安装项目依赖：
+    pip install --upgrade pip
+    pip install -r requirements.txt
+如果你想走国内源加速，可以用：
+    pip install --upgrade pip
+    pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+5.启动软件
+    确认当前还在：
+    conda activate vision_label_py311
+    cd /d E:\vision_label_tool_test_py311
+    然后运行：
+    python app.py
+    如果正常，会打开你的图像标注与训练一体化软件界面。
+
+    
