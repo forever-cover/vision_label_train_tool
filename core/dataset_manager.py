@@ -135,28 +135,50 @@ class DatasetManager:
         meta_path = self.get_label_meta_path(image_name)
         meta = load_meta(meta_path)
         return merge_boxes_with_meta(boxes, meta)
-    
+
     def has_auto_annotation(self, image_name: str) -> bool:
         """
-        判断图片是否包含 auto 预标注框。
-        只要有任意一个框的 source=auto，就认为该图片属于“已预标注”状态。
+        轻量判断图片是否包含 auto 预标注框。
+
+        重要优化：
+        1. 这里只读取 labels_meta/*.json，不再调用 load_image_annotations()；
+        2. 不读取图片尺寸，不创建 QPixmap，不解析 YOLO 坐标；
+        3. 用于左侧图片列表状态刷新和项目统计，避免打开大项目时卡顿。
+
+        状态判断原则：
+        - 有标签 txt，且 meta 中存在 source=auto：已预标注；
+        - 有标签 txt，但 meta 不存在/损坏/没有 auto：默认已人工完成；
+        - 没有标签 txt 或标签为空：未标注。
         """
-        boxes = self.load_image_annotations(image_name)
-        if not boxes:
+        if not self.has_annotation(image_name):
             return False
 
-        for box in boxes:
-            source = str(box.get("source", "") or "").strip().lower()
+        meta_path = self.get_label_meta_path(image_name)
+        if not meta_path.exists():
+            return False
+
+        meta = load_meta(meta_path)
+        meta_boxes = meta.get("boxes") or []
+
+        for item in meta_boxes:
+            if not isinstance(item, dict):
+                continue
+            source = str(item.get("source", "manual") or "manual").strip().lower()
             if source == "auto":
                 return True
+
         return False
 
     def is_manually_completed(self, image_name: str) -> bool:
         """
-        判断图片是否已人工完成。
-        条件：
-        1. 有标注框
-        2. 不包含任何 auto 框
+        轻量判断图片是否已人工完成。
+
+        不读取图片尺寸，不解析完整标注，只用于列表状态：
+        1. labels/xxx.txt 存在且非空；
+        2. labels_meta/xxx.json 中不存在 source=auto。
+
+        兼容老项目：
+        - 如果旧项目只有 labels/xxx.txt，没有 labels_meta/xxx.json，默认认为已人工完成。
         """
         if not self.has_annotation(image_name):
             return False
@@ -164,10 +186,14 @@ class DatasetManager:
 
     def get_image_annotation_status(self, image_name: str) -> str:
         """
-        返回图片标注状态：
+        轻量返回图片标注状态：
         - unlabeled   : 未标注
-        - prelabeled  : 已预标注（存在 auto 框，待人工复核）
-        - completed   : 已人工完成（有框且无 auto 框）
+        - prelabeled  : 已预标注（labels_meta 中存在 auto 框，待人工复核）
+        - completed   : 已人工完成（有标签且无 auto 框）
+
+        该函数用于打开项目、刷新图片列表、项目统计。
+        不会读取图片尺寸，不会加载 QPixmap，不会解析 YOLO 坐标，
+        因此不会影响真正打开图片后的标注显示。
         """
         if not self.has_annotation(image_name):
             return "unlabeled"
@@ -266,7 +292,6 @@ class DatasetManager:
         missing_image_count = 0
         imported_names: list[str] = []
 
-        # 先统计总任务量，供进度条使用
         total_candidates = 0
         if layout_type == "split":
             if import_train:
@@ -552,6 +577,200 @@ class DatasetManager:
             "imported_names": imported_names,
         }
 
+    def _build_ultralytics_runtime_yaml_data(
+        self,
+        ultra_export_root: Path,
+        class_names: list[str],
+    ) -> dict[str, Any]:
+        return {
+            "train": str((ultra_export_root / "images" / "train").resolve()).replace("\\", "/"),
+            "val": str((ultra_export_root / "images" / "val").resolve()).replace("\\", "/"),
+            "nc": len(class_names),
+            "names": class_names,
+        }
+    
+    def _normalize_export_model_path(self, model_value: str) -> str:
+        value = str(model_value or "").strip()
+        if not value:
+            return ""
+        path_obj = Path(value)
+        if path_obj.exists():
+            return str(path_obj.resolve()).replace("\\", "/")
+        return value
+    
+    def _copy_model_into_export_dir(
+        self,
+        export_root: Path,
+        source_model: str,
+        target_filename: str,
+    ) -> tuple[str, str]:
+        """
+        返回：
+        - script_ref: 供生成脚本时使用的 Python 表达式字符串
+        - copied_path: 实际复制后的文件路径；如果未复制则为空字符串
+
+        规则：
+        1. 如果 source_model 是存在的本地文件，则复制到 export_root/models/ 下
+        2. 如果 source_model 不是本地文件（例如 yolov8n.pt），则不复制，直接原样返回
+        """
+        source_model = str(source_model or "").strip()
+        if not source_model:
+            return '""', ""
+
+        src_path = Path(source_model)
+        if src_path.exists() and src_path.is_file():
+            models_dir = export_root / "models"
+            models_dir.mkdir(parents=True, exist_ok=True)
+
+            suffix = src_path.suffix or ".pt"
+            if not target_filename.lower().endswith(suffix.lower()):
+                target_filename = f"{Path(target_filename).stem}{suffix}"
+
+            dst_path = models_dir / target_filename
+            shutil.copy2(src_path, dst_path)
+
+            script_ref = f'str(root / "models" / "{dst_path.name}")'
+            return script_ref, str(dst_path)
+
+        # 官方模型名或其它非本地路径，不复制，直接保留
+        script_ref = repr(source_model)
+        return script_ref, ""
+
+    def _build_export_script_model_bundle(
+        self,
+        export_root: Path,
+        train_mode: str,
+        builtin_model: str,
+        custom_model_path: str,
+        resume_checkpoint: str,
+        auto_use_current_best: bool,
+        current_best_model: str,
+    ) -> dict[str, str]:
+        """
+        解析导出脚本实际应使用的模型来源，并在需要时复制到导出目录。
+        返回：
+        {
+            "mode": "new/finetune/resume",
+            "effective_source": "...",
+            "effective_model_script_ref": "...",          # new/finetune 用
+            "effective_resume_script_ref": "...",         # resume 用
+            "copied_model_path": "...",
+            "copied_resume_path": "...",
+            "raw_effective_model": "...",
+            "raw_effective_resume": "...",
+        }
+        """
+        spec = self._resolve_export_ultralytics_script_spec(
+            train_mode=train_mode,
+            builtin_model=builtin_model,
+            custom_model_path=custom_model_path,
+            resume_checkpoint=resume_checkpoint,
+            auto_use_current_best=auto_use_current_best,
+            current_best_model=current_best_model,
+        )
+
+        mode = spec["mode"]
+        effective_source = spec["effective_source"]
+
+        effective_model_script_ref = '""'
+        effective_resume_script_ref = '""'
+        copied_model_path = ""
+        copied_resume_path = ""
+        raw_effective_model = spec.get("effective_model", "")
+        raw_effective_resume = spec.get("effective_resume_checkpoint", "")
+
+        if mode in {"new", "finetune"}:
+            target_name = "start_model.pt"
+            if mode == "new":
+                target_name = "builtin_model.pt"
+            elif mode == "finetune":
+                target_name = "finetune_start_model.pt"
+
+            effective_model_script_ref, copied_model_path = self._copy_model_into_export_dir(
+                export_root=export_root,
+                source_model=raw_effective_model,
+                target_filename=target_name,
+            )
+
+        elif mode == "resume":
+            effective_resume_script_ref, copied_resume_path = self._copy_model_into_export_dir(
+                export_root=export_root,
+                source_model=raw_effective_resume,
+                target_filename="resume_checkpoint.pt",
+            )
+
+        return {
+            "mode": mode,
+            "effective_source": effective_source,
+            "effective_model_script_ref": effective_model_script_ref,
+            "effective_resume_script_ref": effective_resume_script_ref,
+            "copied_model_path": copied_model_path,
+            "copied_resume_path": copied_resume_path,
+            "raw_effective_model": raw_effective_model,
+            "raw_effective_resume": raw_effective_resume,
+        }
+
+    def _resolve_export_ultralytics_script_spec(
+        self,
+        train_mode: str,
+        builtin_model: str,
+        custom_model_path: str,
+        resume_checkpoint: str,
+        auto_use_current_best: bool,
+        current_best_model: str,
+    ) -> dict[str, str]:
+        mode = str(train_mode or "new").strip().lower()
+        if mode not in {"new", "finetune", "resume"}:
+            mode = "new"
+
+        builtin_model = self._normalize_export_model_path(builtin_model)
+        custom_model_path = self._normalize_export_model_path(custom_model_path)
+        resume_checkpoint = self._normalize_export_model_path(resume_checkpoint)
+        current_best_model = self._normalize_export_model_path(current_best_model)
+
+        effective_model = builtin_model
+        effective_source = "builtin_model"
+        effective_resume = ""
+
+        if mode == "new":
+            effective_model = builtin_model
+            effective_source = "builtin_model"
+
+        elif mode == "finetune":
+            if auto_use_current_best and current_best_model:
+                effective_model = current_best_model
+                effective_source = "current_best_model"
+            elif custom_model_path:
+                effective_model = custom_model_path
+                effective_source = "custom_model_path"
+            else:
+                raise ValueError(
+                    "导出 Ultralytics 微调脚本失败：\n"
+                    "finetune 模式下未找到可用的微调起点。\n"
+                    "请先设置 current_best_model 或自定义模型路径。"
+                )
+
+        elif mode == "resume":
+            if resume_checkpoint:
+                effective_resume = resume_checkpoint
+                effective_source = "resume_checkpoint"
+            elif custom_model_path:
+                effective_resume = custom_model_path
+                effective_source = "custom_model_path"
+            else:
+                raise ValueError(
+                    "导出 Ultralytics 续训脚本失败：\n"
+                    "resume 模式下未找到可用的续训起点。\n"
+                    "请先设置 resume_checkpoint 或自定义模型路径。"
+                )
+
+        return {
+            "mode": mode,
+            "effective_model": effective_model,
+            "effective_resume_checkpoint": effective_resume,
+            "effective_source": effective_source,
+        }
+
     def export_yolo_dataset(
         self,
         val_ratio: float = 0.2,
@@ -577,6 +796,13 @@ class DatasetManager:
         ultra_workers: int = 8,
         ultra_project: str = "runs/train",
         ultra_name: str = "exp",
+
+        ultra_train_mode: str = "new",
+        ultra_custom_model_path: str = "",
+        ultra_resume_checkpoint: str = "",
+        ultra_auto_use_current_best: bool = True,
+        ultra_current_best_model: str = "",
+
         generate_legacy_script: bool = True,
         generate_yolov5_bat: bool = True,
         yolov5_root: str = "",
@@ -629,6 +855,7 @@ class DatasetManager:
 
         ultra_info: dict[str, Any] | None = None
         legacy_info: dict[str, Any] | None = None
+        ultra_runtime_yaml_path: Path | None = None
 
         if normalized_target in {self.EXPORT_TARGET_ULTRA, self.EXPORT_TARGET_BOTH}:
             ultra_info = self._prepare_export_bundle(
@@ -639,6 +866,7 @@ class DatasetManager:
                 class_names=class_names,
             )
 
+            # 导出给手动训练的相对路径版
             ultra_dataset_yaml_path = ultra_export_root / "dataset.yaml"
             ultra_yaml_data = {
                 "path": ".",
@@ -649,6 +877,15 @@ class DatasetManager:
             }
             save_yaml(ultra_yaml_data, ultra_dataset_yaml_path)
             generated_yaml_files.append(str(ultra_dataset_yaml_path))
+
+            # 软件内一键训练专用的绝对路径版
+            ultra_runtime_yaml_path = ultra_export_root / "dataset_runtime.yaml"
+            ultra_runtime_yaml_data = self._build_ultralytics_runtime_yaml_data(
+                ultra_export_root=ultra_export_root,
+                class_names=class_names,
+            )
+            save_yaml(ultra_runtime_yaml_data, ultra_runtime_yaml_path)
+            generated_yaml_files.append(str(ultra_runtime_yaml_path))
 
             if generate_ultralytics_script:
                 generated_scripts.extend(
@@ -662,6 +899,11 @@ class DatasetManager:
                         train_workers=ultra_workers,
                         train_project=ultra_project,
                         train_name=ultra_name,
+                        train_mode=ultra_train_mode,
+                        custom_model_path=ultra_custom_model_path,
+                        resume_checkpoint=ultra_resume_checkpoint,
+                        auto_use_current_best=ultra_auto_use_current_best,
+                        current_best_model=ultra_current_best_model,
                     )
                 )
 
@@ -753,6 +995,7 @@ class DatasetManager:
         return {
             "export_root": export_root,
             "dataset_yaml_path": dataset_yaml_path,
+            "runtime_dataset_yaml_path": ultra_runtime_yaml_path,
             "dataset_yolov5_yaml_path": (legacy_export_root / "dataset_yolov5.yaml") if legacy_export_root else None,
             "ultra_export_root": ultra_export_root if normalized_target in {self.EXPORT_TARGET_ULTRA, self.EXPORT_TARGET_BOTH} else None,
             "legacy_export_root": legacy_export_root,
@@ -865,32 +1108,87 @@ class DatasetManager:
         train_workers: int,
         train_project: str,
         train_name: str,
+        train_mode: str = "new",
+        custom_model_path: str = "",
+        resume_checkpoint: str = "",
+        auto_use_current_best: bool = True,
+        current_best_model: str = "",
     ) -> list[str]:
         generated: list[str] = []
 
+        bundle = self._build_export_script_model_bundle(
+            export_root=export_root,
+            train_mode=train_mode,
+            builtin_model=train_model,
+            custom_model_path=custom_model_path,
+            resume_checkpoint=resume_checkpoint,
+            auto_use_current_best=auto_use_current_best,
+            current_best_model=current_best_model,
+        )
+
         py_path = export_root / "train_ultralytics.py"
-        py_content = (
+
+        header = (
             "from ultralytics import YOLO\n"
             "from pathlib import Path\n\n"
             "def main():\n"
             "    root = Path(__file__).resolve().parent\n"
-            f'    model = YOLO(r"{train_model}")\n'
-            "    model.train(\n"
-            '        data=str(root / "dataset.yaml"),\n'
-            f"        epochs={train_epochs},\n"
-            f"        imgsz={train_imgsz},\n"
-            f"        batch={train_batch},\n"
-            f'        device="{train_device}",\n'
-            f"        workers={train_workers},\n"
-            f'        project=r"{train_project}",\n'
-            f'        name=r"{train_name}",\n'
-            "        exist_ok=True,\n"
-            "    )\n\n"
-            'if __name__ == "__main__":\n'
-            "    main()\n"
         )
+
+        if bundle["mode"] == "resume":
+            py_content = (
+                header
+                + f"    resume_source = {bundle['effective_resume_script_ref']}\n"
+                + "    model = YOLO(resume_source)\n"
+                + "    model.train(resume=True)\n\n"
+                + 'if __name__ == "__main__":\n'
+                + "    main()\n"
+            )
+        else:
+            py_content = (
+                header
+                + f"    model_source = {bundle['effective_model_script_ref']}\n"
+                + "    model = YOLO(model_source)\n"
+                + "    model.train(\n"
+                + '        data=str(root / "dataset.yaml"),\n'
+                + f"        epochs={train_epochs},\n"
+                + f"        imgsz={train_imgsz},\n"
+                + f"        batch={train_batch},\n"
+                + f'        device="{train_device}",\n'
+                + f"        workers={train_workers},\n"
+                + f'        project=r"{train_project}",\n'
+                + f'        name=r"{train_name}",\n'
+                + "        exist_ok=True,\n"
+                + "    )\n\n"
+                + 'if __name__ == "__main__":\n'
+                + "    main()\n"
+            )
+
         py_path.write_text(py_content, encoding="utf-8")
         generated.append(str(py_path))
+
+        info_path = export_root / "train_script_info.txt"
+        info_lines = [
+            f"mode: {bundle['mode']}",
+            f"effective_source: {bundle['effective_source']}",
+            f"builtin_model: {train_model}",
+            f"custom_model_path: {custom_model_path}",
+            f"current_best_model: {current_best_model}",
+            f"resume_checkpoint: {resume_checkpoint}",
+            f"raw_effective_model: {bundle['raw_effective_model']}",
+            f"raw_effective_resume_checkpoint: {bundle['raw_effective_resume']}",
+            f"copied_model_path: {bundle['copied_model_path']}",
+            f"copied_resume_path: {bundle['copied_resume_path']}",
+            f"epochs: {train_epochs}",
+            f"imgsz: {train_imgsz}",
+            f"batch: {train_batch}",
+            f"device: {train_device}",
+            f"workers: {train_workers}",
+            f"project: {train_project}",
+            f"name: {train_name}",
+        ]
+        info_path.write_text("\n".join(info_lines), encoding="utf-8")
+        generated.append(str(info_path))
 
         return generated
 

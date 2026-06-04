@@ -13,6 +13,7 @@ class PrelabelWorker(QObject):
     progress = Signal(int, int, str)
     image_done = Signal(str, object)
     error = Signal(str, str)
+    log = Signal(str)
     finished = Signal(object)
 
     def __init__(
@@ -127,7 +128,13 @@ class PrelabelWorker(QObject):
             return
 
         try:
+            self.log.emit(f"[预标注] 已选中 {total} 张图片，准备启动模型预标注。")
+            self.log.emit(f"[预标注] 模型路径：{self.model_path}")
+            self.log.emit(f"[预标注] 参数：conf={self.conf:.2f}, iou={self.iou:.2f}")
+
             backend_type = self._resolve_backend_type()
+            self.log.emit(f"[预标注] 后端类型：{backend_type}")
+            self.log.emit("[预标注] 正在创建模型后端...")
 
             backend = BackendFactory.create_detection_backend(
                 backend_type=backend_type,
@@ -135,7 +142,10 @@ class PrelabelWorker(QObject):
                 class_names=None,
                 **self.backend_kwargs,
             )
+
+            self.log.emit("[预标注] 正在加载模型，请稍等。首次加载 PyTorch / Ultralytics / CUDA 可能较慢...")
             backend.load()
+            self.log.emit("[预标注] 模型加载完成，开始执行图片推理...")
 
             name_to_project_id = self._build_name_to_project_id_map()
 
@@ -157,6 +167,9 @@ class PrelabelWorker(QObject):
                 self.progress.emit(idx, total, image_name)
 
                 try:
+                    if idx == 1 or idx == total or idx % 20 == 0:
+                        self.log.emit(f"[预标注] 正在推理：{idx}/{total} - {image_name}")
+
                     preds = backend.predict(
                         image_path=image_path,
                         conf=self.conf,
@@ -176,6 +189,9 @@ class PrelabelWorker(QObject):
                     error_count += 1
                     self.error.emit(image_name, str(e))
 
+            self.log.emit(
+                f"[预标注] 处理完成：总数={total}，成功={success_count}，失败={error_count}，未匹配类别跳过={skipped_class_count}"
+            )
             self.finished.emit(
                 {
                     "ok": True,
@@ -188,6 +204,7 @@ class PrelabelWorker(QObject):
             )
 
         except Exception as e:
+            self.log.emit(f"[预标注] 失败：{e}")
             self.finished.emit(
                 {
                     "ok": False,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,13 +16,54 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QDoubleSpinBox,
+    QTextEdit,
     QVBoxLayout,
+    QWidget,
 )
 
 from core.env_manager import EnvManager
+
+
+class CollapsibleGroupBox(QGroupBox):
+    def __init__(self, title: str, checked: bool = False, parent=None) -> None:
+        super().__init__(title, parent)
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.toggled.connect(self._on_toggled)
+
+    def setContentLayout(self, layout) -> None:
+        self.setLayout(layout)
+        self._on_toggled(self.isChecked())
+
+    def _on_toggled(self, checked: bool) -> None:
+        layout = self.layout()
+        if layout is None:
+            return
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            widget = item.widget()
+            if widget is not None:
+                widget.setVisible(checked)
+            else:
+                child_layout = item.layout()
+                if child_layout is not None:
+                    self._set_layout_visible(child_layout, checked)
+
+    def _set_layout_visible(self, layout, visible: bool) -> None:
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            widget = item.widget()
+            if widget is not None:
+                widget.setVisible(visible)
+            else:
+                child_layout = item.layout()
+                if child_layout is not None:
+                    self._set_layout_visible(child_layout, visible)
 
 
 class TrainConfigDialog(QDialog):
@@ -33,7 +75,8 @@ class TrainConfigDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("训练参数设置")
-        self.resize(820, 620)
+        self.resize(780, 640)
+        self.setMinimumSize(700, 520)
 
         self.train_config = train_config or {}
         self.training_state = training_state or {}
@@ -52,9 +95,23 @@ class TrainConfigDialog(QDialog):
         self.support_hint_label.setWordWrap(True)
         root_layout.addWidget(self.support_hint_label)
 
+        # ===== 外层滚动区域 =====
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
+        self.scroll_content = QWidget()
+        self.scroll_layout = QVBoxLayout(self.scroll_content)
+        self.scroll_layout.setContentsMargins(6, 6, 6, 6)
+        self.scroll_layout.setSpacing(10)
+
         # ===== 基本训练参数 =====
         basic_group = QGroupBox("基本训练参数")
         basic_layout = QFormLayout(basic_group)
+        basic_layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        basic_layout.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        basic_layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.train_mode_combo = QComboBox()
         self.train_mode_combo.addItem("新训练（new）", "new")
@@ -63,11 +120,10 @@ class TrainConfigDialog(QDialog):
 
         self.train_backend_value = QLabel("ultralytics")
         self.supported_family_value = QLabel("YOLOv8 / YOLOv5u / YOLO11")
-        self.train_backend_value.setWordWrap(True)
-        self.supported_family_value.setWordWrap(True)
-
-        # ===== 基础模型：内置模型 + 外部模型 =====
-        model_outer_layout = QVBoxLayout()
+        self.train_backend_value.setWordWrap(False)
+        self.supported_family_value.setWordWrap(False)
+        self.train_backend_value.setMinimumWidth(220)
+        self.supported_family_value.setMinimumWidth(220)
 
         builtin_model_row = QHBoxLayout()
         self.model_combo = QComboBox()
@@ -75,19 +131,17 @@ class TrainConfigDialog(QDialog):
         self.model_combo.addItems(self.supported_models)
         builtin_model_row.addWidget(self.model_combo, 1)
 
-        external_model_row = QHBoxLayout()
-        self.external_model_edit = QLineEdit()
-        self.external_model_edit.setPlaceholderText("可选：浏览外部 .pt 模型；留空则使用上方内置模型")
-        self.model_browse_btn = QPushButton("浏览外部模型")
-        self.model_browse_btn.clicked.connect(self.browse_base_model)
-        external_model_row.addWidget(self.external_model_edit, 1)
-        external_model_row.addWidget(self.model_browse_btn)
-
-        model_outer_layout.addLayout(builtin_model_row)
-        model_outer_layout.addLayout(external_model_row)
+        custom_model_row = QHBoxLayout()
+        self.custom_model_edit = QLineEdit()
+        self.custom_model_edit.setPlaceholderText("可选：选择任意 .pt 模型文件")
+        self.model_browse_btn = QPushButton("浏览")
+        self.model_browse_btn.clicked.connect(self.browse_custom_model)
+        custom_model_row.addWidget(self.custom_model_edit, 1)
+        custom_model_row.addWidget(self.model_browse_btn)
 
         resume_row = QHBoxLayout()
         self.resume_edit = QLineEdit()
+        self.resume_edit.setPlaceholderText("resume 模式下可填写 last.pt 或其他 checkpoint / 模型文件")
         self.resume_browse_btn = QPushButton("浏览")
         self.resume_browse_btn.clicked.connect(self.browse_resume_checkpoint)
         resume_row.addWidget(self.resume_edit, 1)
@@ -112,8 +166,9 @@ class TrainConfigDialog(QDialog):
         basic_layout.addRow("训练后端：", self.train_backend_value)
         basic_layout.addRow("支持模型族：", self.supported_family_value)
         basic_layout.addRow("训练模式：", self.train_mode_combo)
-        basic_layout.addRow("基础模型 / 微调起点：", model_outer_layout)
-        basic_layout.addRow("断点续训 checkpoint：", resume_row)
+        basic_layout.addRow("内置基础模型：", builtin_model_row)
+        basic_layout.addRow("自定义模型路径（可选）：", custom_model_row)
+        basic_layout.addRow("续训检查点 / 自定义续训模型：", resume_row)
         basic_layout.addRow("epochs：", self.epochs_spin)
         basic_layout.addRow("imgsz：", self.imgsz_spin)
         basic_layout.addRow("batch：", self.batch_spin)
@@ -123,6 +178,7 @@ class TrainConfigDialog(QDialog):
         # ===== 数据集导出参数 =====
         dataset_group = QGroupBox("数据集导出参数")
         dataset_layout = QFormLayout(dataset_group)
+        dataset_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
 
         self.val_ratio_spin = QDoubleSpinBox()
         self.val_ratio_spin.setRange(0.01, 0.95)
@@ -138,14 +194,14 @@ class TrainConfigDialog(QDialog):
         dataset_layout.addRow("split_seed：", self.split_seed_spin)
         dataset_layout.addRow("dataset_dir_name：", self.dataset_dir_name_edit)
 
-        # ===== 当前项目训练状态显示 =====
-        state_group = QGroupBox("当前项目训练状态")
-        state_layout = QGridLayout(state_group)
+        # ===== 当前项目训练状态（默认折叠） =====
+        state_group = CollapsibleGroupBox("当前项目训练状态", checked=False)
+        state_layout = QGridLayout()
 
         self.current_best_model_value = QLabel("-")
         self.current_best_version_value = QLabel("-")
         self.last_checkpoint_value = QLabel("-")
-        self.auto_use_current_best_checkbox = QCheckBox("继续微调时优先使用 current_best_model")
+        self.auto_use_current_best_checkbox = QCheckBox("在 finetune 模式下优先使用 current_best_model")
 
         self.current_best_model_value.setWordWrap(True)
         self.current_best_version_value.setWordWrap(True)
@@ -161,21 +217,54 @@ class TrainConfigDialog(QDialog):
         state_layout.addWidget(self.last_checkpoint_value, 2, 1)
 
         state_layout.addWidget(self.auto_use_current_best_checkbox, 3, 0, 1, 2)
+        state_group.setContentLayout(state_layout)
 
-        root_layout.addWidget(basic_group)
-        root_layout.addWidget(dataset_group)
-        root_layout.addWidget(state_group)
-
+        # ===== 模式说明（默认折叠） =====
+        mode_hint_group = CollapsibleGroupBox("模式说明", checked=False)
+        mode_hint_layout = QVBoxLayout()
         self.mode_hint_label = QLabel("")
         self.mode_hint_label.setWordWrap(True)
-        root_layout.addWidget(self.mode_hint_label)
+        mode_hint_layout.addWidget(self.mode_hint_label)
+        mode_hint_group.setContentLayout(mode_hint_layout)
+
+        # ===== 实际生效配置预览（默认折叠） =====
+        effective_group = CollapsibleGroupBox("实际生效配置预览", checked=False)
+        effective_layout = QVBoxLayout()
+        self.effective_summary_text = QTextEdit()
+        self.effective_summary_text.setReadOnly(True)
+        self.effective_summary_text.setFixedHeight(95)
+        effective_layout.addWidget(self.effective_summary_text)
+        effective_group.setContentLayout(effective_layout)
+
+        self.scroll_layout.addWidget(basic_group)
+        self.scroll_layout.addWidget(dataset_group)
+        self.scroll_layout.addWidget(state_group)
+        self.scroll_layout.addWidget(mode_hint_group)
+        self.scroll_layout.addWidget(effective_group)
+        self.scroll_layout.addStretch()
+
+        self.scroll_area.setWidget(self.scroll_content)
+        root_layout.addWidget(self.scroll_area)
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.accepted.connect(self.accept)
+        self.buttons.accepted.connect(self._on_accept)
         self.buttons.rejected.connect(self.reject)
         root_layout.addWidget(self.buttons)
 
-        self.train_mode_combo.currentIndexChanged.connect(self._update_mode_state)
+        self.train_mode_combo.currentIndexChanged.connect(self._update_mode_ui)
+        self.train_mode_combo.currentIndexChanged.connect(self._update_effective_summary)
+
+        self.model_combo.currentIndexChanged.connect(self._update_effective_summary)
+        self.custom_model_edit.textChanged.connect(self._update_effective_summary)
+        self.resume_edit.textChanged.connect(self._update_effective_summary)
+        self.auto_use_current_best_checkbox.stateChanged.connect(self._update_effective_summary)
+
+        self.epochs_spin.valueChanged.connect(self._update_effective_summary)
+        self.imgsz_spin.valueChanged.connect(self._update_effective_summary)
+        self.batch_spin.valueChanged.connect(self._update_effective_summary)
+        self.device_combo.currentTextChanged.connect(self._update_effective_summary)
+        self.run_name_edit.textChanged.connect(self._update_effective_summary)
+        self.dataset_dir_name_edit.textChanged.connect(self._update_effective_summary)
 
     def _load_data(self) -> None:
         cfg = self.train_config
@@ -197,18 +286,21 @@ class TrainConfigDialog(QDialog):
 
         if normalized_model_value in self.supported_models:
             self.model_combo.setCurrentText(normalized_model_value)
-            self.external_model_edit.clear()
+            self.custom_model_edit.clear()
         elif Path(model_value).exists():
             self.model_combo.setCurrentText(self.supported_models[0] if self.supported_models else "")
-            self.external_model_edit.setText(model_value)
+            self.custom_model_edit.setText(model_value)
         else:
-            # 兜底：未知名字时先尝试显示归一化后的结果
             if normalized_model_value in self.supported_models:
                 self.model_combo.setCurrentText(normalized_model_value)
-                self.external_model_edit.clear()
+                self.custom_model_edit.clear()
             else:
                 self.model_combo.setCurrentText(self.supported_models[0] if self.supported_models else "")
-                self.external_model_edit.setText(model_value)
+                self.custom_model_edit.setText(model_value)
+
+        custom_model_path = str(cfg.get("custom_model_path", "") or "").strip()
+        if custom_model_path:
+            self.custom_model_edit.setText(custom_model_path)
 
         self.resume_edit.setText(str(cfg.get("resume_checkpoint", "") or ""))
 
@@ -227,60 +319,205 @@ class TrainConfigDialog(QDialog):
         self.last_checkpoint_value.setText(str(state.get("last_checkpoint", "") or "-"))
         self.auto_use_current_best_checkbox.setChecked(bool(state.get("auto_use_current_best", True)))
 
-        self._update_mode_state()
+        self._update_mode_ui()
+        self._update_effective_summary()
 
-    def _update_mode_state(self) -> None:
-        mode = self.train_mode_combo.currentData()
+    def _get_current_mode(self) -> str:
+        return str(self.train_mode_combo.currentData() or "finetune").strip().lower()
+
+    def _current_best_model_path(self) -> str:
+        value = str(self.training_state.get("current_best_model", "") or "").strip()
+        if value and value != "-" and Path(value).exists():
+            return value
+        return ""
+
+    def _custom_model_path(self) -> str:
+        return self.custom_model_edit.text().strip()
+
+    def _resume_checkpoint_path(self) -> str:
+        return self.resume_edit.text().strip()
+
+    def _selected_builtin_model(self) -> str:
+        return self.env_manager.normalize_ultralytics_model_name(self.model_combo.currentText().strip())
+
+    def _update_mode_ui(self) -> None:
+        mode = self._get_current_mode()
+
+        is_new = mode == "new"
+        is_finetune = mode == "finetune"
         is_resume = mode == "resume"
+
+        self.model_combo.setEnabled(is_new)
+
+        self.custom_model_edit.setEnabled(is_finetune or is_resume)
+        self.model_browse_btn.setEnabled(is_finetune or is_resume)
+
+        self.auto_use_current_best_checkbox.setEnabled(is_finetune)
 
         self.resume_edit.setEnabled(is_resume)
         self.resume_browse_btn.setEnabled(is_resume)
 
-        self.model_combo.setEnabled(not is_resume)
-        self.external_model_edit.setEnabled(not is_resume)
-        self.model_browse_btn.setEnabled(not is_resume)
-
-        if mode == "new":
+        if is_new:
+            self.mode_hint_label.setText("new：从内置基础模型开始新训练。")
+        elif is_finetune:
             self.mode_hint_label.setText(
-                "说明：新训练模式会从“内置模型”或“外部模型”开始训练，不使用 current_best_model。"
-            )
-        elif mode == "finetune":
-            self.mode_hint_label.setText(
-                "说明：继续微调模式下，若勾选“优先使用 current_best_model”，且项目中已有 current_best_model，"
-                "则训练会优先从 current_best_model 开始；否则使用“基础模型 / 微调起点”。"
+                "finetune：从已有模型继续微调。优先级为 current_best_model > 自定义模型路径。"
             )
         else:
             self.mode_hint_label.setText(
-                "说明：断点续训模式会直接使用“断点续训 checkpoint”字段对应的 last.pt / checkpoint 恢复训练。"
+                "resume：从 checkpoint 继续训练。优先使用续训检查点；若未填写，则允许使用自定义模型路径。"
             )
 
-    def browse_base_model(self) -> None:
+    def _update_effective_summary(self) -> None:
+        mode = self._get_current_mode()
+
+        builtin_model = self._selected_builtin_model()
+        custom_model = self._custom_model_path()
+        resume_checkpoint = self._resume_checkpoint_path()
+        current_best_model = self._current_best_model_path()
+        use_current_best = bool(self.auto_use_current_best_checkbox.isChecked())
+
+        effective_source = "-"
+        effective_model = "-"
+        effective_resume = "-"
+
+        if mode == "new":
+            effective_source = "builtin model"
+            effective_model = builtin_model
+
+        elif mode == "finetune":
+            if use_current_best and current_best_model:
+                effective_source = "current_best_model"
+                effective_model = current_best_model
+            elif custom_model:
+                effective_source = "custom model path"
+                effective_model = custom_model
+            else:
+                effective_source = "(not set)"
+                effective_model = "(need current_best_model or custom model path)"
+
+        elif mode == "resume":
+            if resume_checkpoint:
+                effective_source = "resume_checkpoint"
+                effective_resume = resume_checkpoint
+            elif custom_model:
+                effective_source = "custom model path"
+                effective_resume = custom_model
+            else:
+                effective_source = "(not set)"
+                effective_resume = "(need resume_checkpoint or custom model path)"
+
+        lines = [
+            f"mode: {mode}",
+            f"effective source: {effective_source}",
+        ]
+
+        if mode in ("new", "finetune"):
+            lines.append(f"effective model: {effective_model}")
+        else:
+            lines.append(f"effective resume checkpoint: {effective_resume}")
+
+        lines.extend(
+            [
+                f"device: {self.device_combo.currentText().strip()}",
+                f"run_name: {self.run_name_edit.text().strip()}",
+                f"dataset_dir_name: {self.dataset_dir_name_edit.text().strip()}",
+            ]
+        )
+
+        self.effective_summary_text.setPlainText("\n".join(lines))
+
+    def browse_custom_model(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "选择外部基础模型 / 微调起点",
+            "选择自定义模型",
             "",
             "PyTorch Model (*.pt)",
         )
         if path:
-            self.external_model_edit.setText(path)
+            self.custom_model_edit.setText(path)
 
     def browse_resume_checkpoint(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "选择断点续训 checkpoint",
+            "选择续训检查点 / 自定义续训模型",
             "",
             "PyTorch Model (*.pt)",
         )
         if path:
             self.resume_edit.setText(path)
 
-    def _get_selected_model_value(self) -> str:
-        external_path = self.external_model_edit.text().strip()
-        if external_path:
-            return external_path
+    def _validate_before_accept(self) -> tuple[bool, str]:
+        mode = self._get_current_mode()
 
-        model_name = self.model_combo.currentText().strip()
-        return self.env_manager.normalize_ultralytics_model_name(model_name)
+        run_name = self.run_name_edit.text().strip()
+        dataset_dir_name = self.dataset_dir_name_edit.text().strip()
+        device = self.device_combo.currentText().strip()
+
+        if not run_name:
+            return False, "run_name 不能为空"
+        if not dataset_dir_name:
+            return False, "dataset_dir_name 不能为空"
+        if not device:
+            return False, "device 不能为空"
+
+        if mode == "new":
+            builtin_model = self._selected_builtin_model()
+            if not builtin_model:
+                return False, "new 模式下，内置基础模型不能为空"
+
+        elif mode == "finetune":
+            current_best_model = self._current_best_model_path()
+            use_current_best = bool(self.auto_use_current_best_checkbox.isChecked())
+            custom_model = self._custom_model_path()
+
+            if not ((use_current_best and current_best_model) or custom_model):
+                return (
+                    False,
+                    "finetune 模式下，必须提供可用的微调起点：\n"
+                    "- 勾选并存在 current_best_model\n"
+                    "或\n"
+                    "- 填写自定义模型路径"
+                )
+
+        elif mode == "resume":
+            resume_checkpoint = self._resume_checkpoint_path()
+            custom_model = self._custom_model_path()
+
+            if not (resume_checkpoint or custom_model):
+                return (
+                    False,
+                    "resume 模式下，必须提供可用的续训起点：\n"
+                    "- 续训检查点 / 自定义续训模型\n"
+                    "或\n"
+                    "- 自定义模型路径"
+                )
+
+        return True, ""
+
+    def _on_accept(self) -> None:
+        ok, message = self._validate_before_accept()
+        if not ok:
+            QMessageBox.warning(self, "提示", message)
+            return
+        self.accept()
+
+    def _get_selected_model_value(self) -> str:
+        mode = self._get_current_mode()
+
+        if mode == "new":
+            return self._selected_builtin_model()
+
+        if mode == "finetune":
+            custom_model = self._custom_model_path()
+            if custom_model:
+                return custom_model
+            return self._selected_builtin_model()
+
+        custom_model = self._custom_model_path()
+        if custom_model:
+            return custom_model
+        return self._selected_builtin_model()
 
     def get_train_config(self) -> dict[str, Any]:
         return {
@@ -288,6 +525,7 @@ class TrainConfigDialog(QDialog):
             "supported_family": "YOLOv8 / YOLOv5u / YOLO11",
             "train_mode": self.train_mode_combo.currentData(),
             "model": self._get_selected_model_value(),
+            "custom_model_path": self.custom_model_edit.text().strip(),
             "resume_checkpoint": self.resume_edit.text().strip(),
             "epochs": int(self.epochs_spin.value()),
             "imgsz": int(self.imgsz_spin.value()),

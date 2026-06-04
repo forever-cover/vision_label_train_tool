@@ -1,13 +1,69 @@
+# Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 .venv/
+venv/
+env/
+*.egg-info/
+
+# IDE
 .vscode/
 .idea/
+
+# Logs
+logs/
+*.log
+
+# Project data
+projects/
+data/
+datasets/
+images/
+labels/
+videos/
+frames/
 runs/
-log/
-dist/
-build/
+outputs/
+exports/
+weights/
+models/
+prelabels/
+evidence/
+ng_evidence/
+
+# Model files
 *.pt
 *.pth
 *.onnx
 *.engine
+*.tflite
+*.xml
+*.bin
+
+# Media files
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.avi
+*.mp4
+*.mov
+*.mkv
+
+# Dataset / result files
+*.csv
+
+# Local config / secrets
+.env
+*.env
+config.local.yaml
+config.local.json
+backend_config.local.json
+
+# Windows
+Thumbs.db
+Desktop.ini

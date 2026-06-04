@@ -1235,64 +1235,11 @@ class CanvasWidget(QWidget):
         return False
 
     def keyPressEvent(self, event: QKeyEvent):
+        # 仅保留非截图范围内的画布快捷键：C 显示/隐藏参考线。
+        # 已删除截图中的 Tab / Shift+Tab / 方向键 / J-L-I-K 及其组合键。
         if event.key() == Qt.Key_C and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
             self.toggle_crosshair()
             event.accept()
             return
-
-        if self.mode == "select":
-            ctrl_pressed = bool(event.modifiers() & Qt.ControlModifier)
-            alt_pressed = bool(event.modifiers() & Qt.AltModifier)
-            step = 10 if ctrl_pressed else 1
-
-            if event.key() == Qt.Key_Tab and not (event.modifiers() & Qt.ShiftModifier):
-                if self.select_next_box():
-                    event.accept()
-                    return
-
-            if event.key() == Qt.Key_Backtab or (
-                event.key() == Qt.Key_Tab and (event.modifiers() & Qt.ShiftModifier)
-            ):
-                if self.select_prev_box():
-                    event.accept()
-                    return
-
-            if self.selected_box_index is not None:
-                if event.key() == Qt.Key_Left:
-                    if self.nudge_selected_box(-step, 0):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_Right:
-                    if self.nudge_selected_box(step, 0):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_Up:
-                    if self.nudge_selected_box(0, -step):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_Down:
-                    if self.nudge_selected_box(0, step):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_J:
-                    delta = step if alt_pressed else -step
-                    if self.adjust_selected_box_edge("left", delta):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_L:
-                    delta = -step if alt_pressed else step
-                    if self.adjust_selected_box_edge("right", delta):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_I:
-                    delta = step if alt_pressed else -step
-                    if self.adjust_selected_box_edge("top", delta):
-                        event.accept()
-                        return
-                elif event.key() == Qt.Key_K:
-                    delta = -step if alt_pressed else step
-                    if self.adjust_selected_box_edge("bottom", delta):
-                        event.accept()
-                        return
 
         super().keyPressEvent(event)

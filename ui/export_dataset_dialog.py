@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QDoubleSpinBox,
     QVBoxLayout,
+    QScrollArea,
+    QWidget,
 )
 
 
@@ -37,6 +39,10 @@ class ExportDatasetDialog(QDialog):
     - legacy_export_dir   # 注意：这里返回的是“最终输出目录”，不是基础目录
     - legacy_weights
     - generate_yolov5_bat
+
+    本版优化：
+    - 主体内容加入 QScrollArea，避免窗口内容过长时溢出屏幕；
+    - 底部 OK / Cancel 按钮固定在窗口底部，不随内容滚动。
     """
 
     EXPORT_TARGET_ULTRA = "ultralytics_only"
@@ -56,13 +62,16 @@ class ExportDatasetDialog(QDialog):
         default_workers: int = 8,
         default_project: str = "runs/train",
         default_name: str = "exp",
+        default_train_mode: str = "new",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("导出 YOLO 数据集 / 训练包")
-        self.resize(920, 820)
+        self.resize(920, 720)
+        self.setMinimumSize(760, 520)
 
         self.default_train_model = default_train_model
+        self.default_train_mode = str(default_train_mode or "new").strip().lower()
 
         self._init_ui(
             default_dataset_dir_name=default_dataset_dir_name,
@@ -96,15 +105,39 @@ class ExportDatasetDialog(QDialog):
     ) -> None:
         root_layout = QVBoxLayout(self)
 
+        mode_text_map = {
+            "new": "新训练（new）",
+            "finetune": "继续微调（finetune）",
+            "resume": "断点续训（resume）",
+        }
+        mode_text = mode_text_map.get(self.default_train_mode, self.default_train_mode)
+
         self.header_label = QLabel(
             "说明：\n"
             "1. 软件内一键训练仅支持 Ultralytics（YOLOv8 / YOLOv5u / YOLO11）。\n"
             "2. 老版 YOLOv5 仅支持导出训练包，不支持软件内直接一键训练。\n"
             "3. Legacy YOLOv5 导出时，建议把训练包输出到 yolov5 仓库目录内，或其同级目录。\n"
-            "4. Legacy YOLOv5 的“实际输出目录”会自动按“训练包基础目录 / dataset_dir_name”拼接。"
+            "4. Legacy YOLOv5 的“实际输出目录”会自动按“训练包基础目录 / dataset_dir_name”拼接。\n"
+            "5. 当前导出生成的 Ultralytics 训练脚本将跟随项目训练模式 train_mode 自动生成：new / finetune / resume。"
         )
         self.header_label.setWordWrap(True)
         root_layout.addWidget(self.header_label)
+
+        self.train_mode_hint_label = QLabel(
+            f"当前导出将跟随项目 train_mode：{mode_text}"
+        )
+        self.train_mode_hint_label.setWordWrap(True)
+        self.train_mode_hint_label.setStyleSheet(
+            """
+            QLabel {
+                color: #1f4e79;
+                font-size: 13px;
+                font-weight: 600;
+                padding: 4px 0px 8px 0px;
+            }
+            """
+        )
+        root_layout.addWidget(self.train_mode_hint_label)
 
         # ===== 导出目标 =====
         target_group = QGroupBox("导出目标")
@@ -173,6 +206,12 @@ class ExportDatasetDialog(QDialog):
         self.ultra_project_edit = QLineEdit(default_project)
         self.ultra_name_edit = QLineEdit(default_name)
 
+        self.ultra_mode_follow_hint = QLabel(
+            f"当前 Ultralytics 脚本将跟随 train_mode：{mode_text}"
+        )
+        self.ultra_mode_follow_hint.setWordWrap(True)
+        self.ultra_mode_follow_hint.setStyleSheet("color: #555555;")
+
         ultra_layout.addRow("生成训练脚本：", self.generate_ultralytics_script_checkbox)
         ultra_layout.addRow("基础模型：", self.ultra_model_edit)
         ultra_layout.addRow("epochs：", self.ultra_epochs_spin)
@@ -182,6 +221,7 @@ class ExportDatasetDialog(QDialog):
         ultra_layout.addRow("workers：", self.ultra_workers_spin)
         ultra_layout.addRow("project：", self.ultra_project_edit)
         ultra_layout.addRow("name：", self.ultra_name_edit)
+        ultra_layout.addRow("模式提示：", self.ultra_mode_follow_hint)
 
         # ===== Legacy YOLOv5 包配置 =====
         self.legacy_group = QGroupBox("Legacy YOLOv5 训练包配置")
@@ -304,6 +344,53 @@ class ExportDatasetDialog(QDialog):
         self.buttons.accepted.connect(self._on_accept)
         self.buttons.rejected.connect(self.reject)
         root_layout.addWidget(self.buttons)
+
+        # 主体内容过长时启用滚动区域，避免窗口溢出屏幕
+        self._wrap_content_in_scroll_area(root_layout)
+
+    def _wrap_content_in_scroll_area(self, root_layout: QVBoxLayout) -> None:
+        """
+        将主体内容放入滚动区域，只保留底部 OK/Cancel 按钮固定显示。
+        """
+        if root_layout.count() <= 1:
+            return
+
+        # 最后一项是按钮区域，先取出来，保持按钮固定在底部
+        button_item = root_layout.takeAt(root_layout.count() - 1)
+
+        self.scroll_content = QWidget()
+        content_layout = QVBoxLayout(self.scroll_content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(10)
+
+        # 把原来 root_layout 里的主体内容全部移动到滚动内容区
+        while root_layout.count() > 0:
+            item = root_layout.takeAt(0)
+
+            widget = item.widget()
+            child_layout = item.layout()
+
+            if widget is not None:
+                content_layout.addWidget(widget)
+            elif child_layout is not None:
+                content_layout.addLayout(child_layout)
+
+        content_layout.addStretch()
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setWidget(self.scroll_content)
+
+        # 滚动区域占主体空间
+        root_layout.addWidget(self.scroll_area, 1)
+
+        # 按钮区域重新放回底部，不参与滚动
+        if button_item.widget() is not None:
+            root_layout.addWidget(button_item.widget())
+        elif button_item.layout() is not None:
+            root_layout.addLayout(button_item.layout())
 
     def _browse_yolov5_root(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "选择 yolov5 仓库根目录")

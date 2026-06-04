@@ -66,6 +66,49 @@ class ModelManager:
         return max_version + 1
 
     @staticmethod
+    def _load_train_history(models_dir: Path) -> list[dict[str, Any]]:
+        history_path = models_dir / "train_history.json"
+        if not history_path.exists():
+            return []
+
+        try:
+            with open(history_path, "r", encoding="utf-8") as f:
+                history = json.load(f) or []
+            if isinstance(history, list):
+                return [item for item in history if isinstance(item, dict)]
+        except Exception:
+            pass
+        return []
+
+    @staticmethod
+    def _find_synced_history_for_run(models_dir: Path, run_dir: Path) -> dict[str, Any] | None:
+        """
+        判断某个 run_dir 是否已经同步过。
+        作用：避免同一个 runs/xxx/weights/best.pt 被重复复制成 bestV1、bestV2、bestV3。
+        """
+        run_dir_str = str(run_dir.resolve())
+        history = ModelManager._load_train_history(models_dir)
+
+        for item in reversed(history):
+            old_run_dir = str(item.get("run_dir", "") or "").strip()
+            if not old_run_dir:
+                continue
+
+            try:
+                old_run_dir_str = str(Path(old_run_dir).resolve())
+            except Exception:
+                old_run_dir_str = old_run_dir
+
+            if old_run_dir_str != run_dir_str:
+                continue
+
+            versioned = str(item.get("best_model_versioned", "") or "").strip()
+            if versioned and Path(versioned).exists():
+                return item
+
+        return None
+
+    @staticmethod
     def list_available_models(project_data: dict[str, Any]) -> list[dict[str, str]]:
         """
         返回当前项目可用于预标注/训练的模型列表：
@@ -201,24 +244,23 @@ class ModelManager:
         models_dir = ModelManager._models_dir(project_data)
         history_path = models_dir / "train_history.json"
 
-        history: list[dict[str, Any]] = []
-        if history_path.exists():
-            try:
-                with open(history_path, "r", encoding="utf-8") as f:
-                    history = json.load(f) or []
-                if not isinstance(history, list):
-                    history = []
-            except Exception:
-                history = []
+        history: list[dict[str, Any]] = ModelManager._load_train_history(models_dir)
+
+        source_best_path = Path(run_dir) / "weights" / "best.pt"
+        source_best_mtime = source_best_path.stat().st_mtime if source_best_path.exists() else None
+        source_best_size = source_best_path.stat().st_size if source_best_path.exists() else None
 
         history.append(
             {
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "version": f"V{version_index}",
-                "run_dir": str(run_dir),
-                "best_model_versioned": str(best_versioned_path),
-                "best_model_current": str(best_current_path),
-                "last_checkpoint": str(last_dst) if last_dst else "",
+                "run_dir": str(Path(run_dir).resolve()),
+                "best_model_versioned": str(best_versioned_path.resolve()),
+                "best_model_current": str(best_current_path.resolve()),
+                "last_checkpoint": str(last_dst.resolve()) if last_dst else "",
+                "source_best_path": str(source_best_path.resolve()) if source_best_path.exists() else "",
+                "source_best_mtime": source_best_mtime,
+                "source_best_size": source_best_size,
             }
         )
 
@@ -242,6 +284,45 @@ class ModelManager:
             }
 
         models_dir = ModelManager._models_dir(project_data)
+        run_dir = run_dir.resolve()
+
+        synced_item = ModelManager._find_synced_history_for_run(models_dir, run_dir)
+        if synced_item is not None:
+            best_versioned_path = Path(str(synced_item.get("best_model_versioned", "")))
+            best_current_dst = models_dir / "best_current.pt"
+            last_dst = models_dir / "last_train.pt"
+
+            if best_versioned_path.exists():
+                shutil.copy2(best_versioned_path, best_current_dst)
+
+            last_from_history = str(synced_item.get("last_checkpoint", "") or "").strip()
+            last_dst_str = ""
+            if last_from_history and Path(last_from_history).exists():
+                if Path(last_from_history).resolve() != last_dst.resolve():
+                    shutil.copy2(last_from_history, last_dst)
+                last_dst_str = str(last_dst.resolve())
+            elif last_path.exists():
+                shutil.copy2(last_path, last_dst)
+                last_dst_str = str(last_dst.resolve())
+
+            training_state = project_data.setdefault("training_state", {})
+            version_text = str(synced_item.get("version", "") or "").strip()
+            training_state["current_best_model"] = str(best_current_dst.resolve())
+            training_state["current_best_model_versioned"] = str(best_versioned_path.resolve())
+            training_state["current_best_version"] = version_text
+            training_state["last_checkpoint"] = last_dst_str
+            training_state.setdefault("auto_use_current_best", True)
+            save_yaml(project_data, ModelManager._project_yaml_path(project_data))
+
+            return {
+                "updated": True,
+                "already_synced": True,
+                "best_model": str(best_current_dst.resolve()),
+                "best_model_versioned": str(best_versioned_path.resolve()),
+                "best_version": version_text,
+                "last_checkpoint": last_dst_str,
+                "message": f"该训练结果已同步过，本次不再生成新的 bestV，沿用版本: {best_versioned_path.name}",
+            }
 
         version_index = ModelManager._get_next_best_version(models_dir)
         best_versioned_dst = models_dir / f"bestV{version_index}.pt"
